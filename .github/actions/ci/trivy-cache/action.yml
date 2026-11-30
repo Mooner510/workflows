@@ -23,7 +23,8 @@ runs:
         # Read-only jobs (same-repository pull requests) read the trusted writer's DB in place:
         # Trivy opens it read-only, so a link replaces the download. A DB older than
         # max_age_hours is not reused; Trivy then downloads a fresh one into the job-local cache.
-        # The Java DB (sqlite) is not linked: it is only fetched for images that contain jars.
+        # The Java DB (sqlite, only fetched for images with a JDK or jars; about 1.6 minutes to download) is copied instead,
+        # since Trivy's read-only use of it is not verified: a copy on local disk takes seconds.
         ro_cache=/cache/tool/trivy-cache
         max_age_hours=72
         if [[ "${GHARP_CACHE_MODE:-}" == ro && -f "$ro_cache/db/trivy.db" && -f "$ro_cache/db/metadata.json" && ! -e "$cache_dir/db" ]]; then
@@ -36,6 +37,18 @@ runs:
             echo "==> Trivy DB: linked to read-only cache (updated $updated)"
           else
             echo "==> Trivy DB: read-only cache is older than ${max_age_hours}h (${updated:-unknown}); downloading"
+          fi
+          if [[ -f "$ro_cache/java-db/trivy-java.db" && -f "$ro_cache/java-db/metadata.json" && ! -e "$cache_dir/java-db" ]]; then
+            java_at="$(jq -r '.DownloadedAt // .UpdatedAt // empty' "$ro_cache/java-db/metadata.json" 2>/dev/null || true)"
+            java_epoch="$(date -u -d "$java_at" +%s 2>/dev/null || echo 0)"
+            java_age=$(( ($(date -u +%s) - java_epoch) / 3600 ))
+            if [[ -n "$java_at" ]] && (( java_epoch > 0 && java_age <= max_age_hours )); then
+              cp -R "$ro_cache/java-db" "$cache_dir/java-db"
+              echo "TRIVY_SKIP_JAVA_DB_UPDATE=true" >>"$GITHUB_ENV"
+              echo "==> Trivy Java DB: copied from read-only cache (downloaded $java_at)"
+            else
+              echo "==> Trivy Java DB: read-only cache is older than ${max_age_hours}h (${java_at:-unknown}); downloading if needed"
+            fi
           fi
           if [[ -f "$ro_cache/policy/metadata.json" && ! -e "$cache_dir/policy" ]]; then
             ln -s "$ro_cache/policy" "$cache_dir/policy"
