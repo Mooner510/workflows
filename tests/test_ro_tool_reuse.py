@@ -75,6 +75,13 @@ class TrivyCacheTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def seed_java(self, age_hours):
+        java = self.ro / "trivy-cache" / "java-db"
+        java.mkdir(parents=True)
+        (java / "trivy-java.db").write_text("java")
+        at = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=age_hours)
+        (java / "metadata.json").write_text(json.dumps({"Version": 1, "DownloadedAt": at.strftime("%Y-%m-%dT%H:%M:%S.%fZ")}))
+
     def seed_ro(self, age_hours, policy=True):
         db = self.ro / "trivy-cache" / "db"
         db.mkdir(parents=True)
@@ -120,6 +127,31 @@ class TrivyCacheTest(unittest.TestCase):
         self.assertNotIn("TRIVY_SKIP_DB_UPDATE", values)
         self.assertNotIn("TRIVY_SKIP_CHECK_UPDATE", values)
         self.assertIn("older than", out)
+
+    def test_read_only_job_copies_a_fresh_java_db(self):
+        self.seed_ro(age_hours=5)
+        self.seed_java(age_hours=10)
+        values, out = self.run_action(GHARP_CACHE_MODE="ro", RUNNER_TOOL_CACHE=str(self.root / "job-tools"))
+        java = pathlib.Path(values["TRIVY_CACHE_DIR"]) / "java-db"
+        self.assertFalse(java.is_symlink(), "a copy, not a link")
+        self.assertEqual((java / "trivy-java.db").read_text(), "java")
+        self.assertEqual(values["TRIVY_SKIP_JAVA_DB_UPDATE"], "true")
+        self.assertIn("Java DB: copied", out)
+
+    def test_read_only_job_leaves_a_stale_java_db(self):
+        self.seed_ro(age_hours=5)
+        self.seed_java(age_hours=100)
+        values, out = self.run_action(GHARP_CACHE_MODE="ro", RUNNER_TOOL_CACHE=str(self.root / "job-tools"))
+        self.assertFalse((pathlib.Path(values["TRIVY_CACHE_DIR"]) / "java-db").exists())
+        self.assertNotIn("TRIVY_SKIP_JAVA_DB_UPDATE", values)
+        self.assertIn("Java DB: read-only cache is older than", out)
+
+    def test_trusted_writer_does_not_copy_the_java_db(self):
+        self.seed_java(age_hours=1)
+        dependency_cache = self.root / "dependency"
+        values, _ = self.run_action(GHARP_CACHE_MODE="rw", GHARP_DEPENDENCY_CACHE=str(dependency_cache))
+        self.assertFalse((dependency_cache / "trivy-cache" / "java-db").exists(), "the writer keeps its own, refreshed by Trivy")
+        self.assertNotIn("TRIVY_SKIP_JAVA_DB_UPDATE", values)
 
     def test_uncached_job_uses_a_job_local_cache(self):
         self.seed_ro(age_hours=1)
