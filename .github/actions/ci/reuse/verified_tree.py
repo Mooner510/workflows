@@ -15,6 +15,12 @@ GitHub Actions API reports about runs of this repository:
 * it ran the same version (resolved commit) of the central reusable workflow, and
 * it contains a successful job for every job this run would skip.
 
+A push to the default branch can additionally take over the Docker images of that run
+(`image_services`). That is only reported when the caller asks for it (`REUSE_IMAGES`), the checks above
+are all reused, and the run has a successful `Docker <service>` job for the service. The decision is a
+request, not a proof: gharp (the trusted deployer) re-derives every fact from GitHub and from its own
+promotion records and refuses the promotion otherwise.
+
 Pull request runs, other branches, other events, failed or cancelled runs, and anything that cannot
 be read are never evidence. A run that is still in progress is waited for (bounded).
 """
@@ -144,6 +150,14 @@ def required_job_names(scope, security_required, ci_names, image_services):
     return names
 
 
+def reusable_image_services(settings, have):
+    """Services of a default-branch push whose image the verified dev run built (and gharp promoted)."""
+    if not settings["reuse_images"]:
+        return []
+    names = {str(item.get("name", "")) for item in settings["all_services"] if isinstance(item, dict)}
+    return sorted(name for name in names if name and f"Docker {name}" in have)
+
+
 def trusted_runs(api, repository, commits, branch, own_identity):
     """Runs that qualify as evidence, partitioned into succeeded and still running."""
     succeeded, running = [], []
@@ -227,6 +241,7 @@ def decide(api, settings):
             missing = sorted(required - have)
             if not missing:
                 return {
+                    "image_services": reusable_image_services(settings, have) if scope == "checks" else [],
                     "scope": scope,
                     "tree": tree,
                     "run_id": run["id"],
@@ -284,6 +299,8 @@ def settings_from_environment():
         "security_required": flag("SECURITY_REQUIRED"),
         "ci_names": ci_names,
         "image_services": json_list("IMAGE_SERVICES"),
+        "all_services": json_list("ALL_SERVICES"),
+        "reuse_images": flag("REUSE_IMAGES"),
         "wait_seconds": max(0, int(env("WAIT_SECONDS", "0") or 0)),
         "poll_seconds": max(1, int(env("POLL_SECONDS", "15") or 15)),
     }
@@ -313,14 +330,16 @@ def main():
         outcome = decide(api, settings)
     except NoReuse as reason:
         log(f"Verified-tree reuse: not applied ({reason}). Every required job runs.")
-        write_outputs({"reused": "false", "scope": "none", "reason": str(reason).replace("\n", " ")})
+        write_outputs({"reused": "false", "scope": "none", "image_services": "[]", "reason": str(reason).replace("\n", " ")})
         return 0
     except Exception as error:  # fail-safe: an unexpected problem must never skip validation
         log(f"Verified-tree reuse: not applied (unexpected {type(error).__name__}: {error}). Every required job runs.")
-        write_outputs({"reused": "false", "scope": "none", "reason": f"unexpected {type(error).__name__}"})
+        write_outputs({"reused": "false", "scope": "none", "image_services": "[]", "reason": f"unexpected {type(error).__name__}"})
         return 0
 
     covers = "Security, language CI" + (" and Docker image build/scan" if outcome["scope"] == "all" else "")
+    if outcome["image_services"]:
+        covers += f"; Docker images taken over from the verified run: {', '.join(outcome['image_services'])}"
     log(
         f"Verified-tree reuse: tree {outcome['tree']} was verified by {settings['trusted_branch']} push run "
         f"{outcome['run_id']} ({outcome['head_sha']}) with the same workflow version. Skipping {covers}."
@@ -329,6 +348,7 @@ def main():
         {
             "reused": "true",
             "scope": outcome["scope"],
+            "image_services": json.dumps(outcome["image_services"], separators=(",", ":")),
             "tree": outcome["tree"],
             "run_id": outcome["run_id"],
             "run_url": outcome["run_url"],

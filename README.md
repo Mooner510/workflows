@@ -355,14 +355,32 @@ pull request run, 다른 branch·event, fork, 실패/취소 run, force_all·`dif
 | run | 재사용하면 건너뛰는 것 |
 | --- | --- |
 | dev → default branch PR | Security, language/migration CI, Docker image build·scan (`Verify`만 돈다) |
-| default branch push | Security, language/migration CI. Docker image job은 이 run의 sealed bundle이 production promotion handoff가 되므로 그대로 실행한다 |
+| default branch push | Security, language/migration CI. Docker image job은 이 run의 sealed bundle이 production promotion handoff가 되므로 그대로 실행한다. 단 `reuse_images: true`이면 dev run이 이미 빌드한 service의 image는 [dev image 승격](#dev-image-승격-reuse_images)으로 대체한다 |
 | 그 밖의 모든 run | 없음 |
 
 CI-only OCI artifact(`artifacts:`) job은 재사용하지 않는다. `reuse_verified: false` input으로 끌 수 있다.
 
 **caller 요구사항:** API로 run 기록을 읽으려면 caller의 `ci.yml`이 `permissions`에 `actions: read`를 추가해야 한다(`contents: read`와 함께). 없으면 API가 거부되어 재사용 없이 전부 실행한다(로그에 이유가 남는다). `project-ci.yml`은 workflow 전체 `permissions`를 선언하지 않는다. Contract job만 caller의 token 권한을 그대로 쓰고 나머지 job은 `contents: read`로 고정한다.
 
-한계: 재사용 여부는 job 이름 단위로 확인한다. 같은 language group 안에서 근거 run과 이번 run이 서로 다른 component를 검사했는지는 구분하지 않는다. Production deploy가 쓰는 image는 여전히 default branch push run이 빌드·scan한 bundle이다(`project deploy`는 그 run의 `Docker <service>` job을 요구한다). dev에서 빌드한 image를 production revision으로 승격하려면 gharp(trusted deployer) 쪽 변경이 필요하다.
+한계: 재사용 여부는 job 이름 단위로 확인한다. 같은 language group 안에서 근거 run과 이번 run이 서로 다른 component를 검사했는지는 구분하지 않는다. Production deploy가 쓰는 image는 기본적으로 default branch push run이 빌드·scan한 bundle이다(`project deploy`는 그 run의 `Docker <service>` job을 요구한다). dev에서 빌드한 image를 쓰는 방법은 아래 `reuse_images`다.
+
+#### dev image 승격 (`reuse_images`)
+
+default branch push에서 tree가 같은 dev push run이 service의 image를 이미 빌드·scan·promotion했다면, 같은 소스를 다시 빌드하지 않고 그 image(같은 image id)를 production revision의 promotion으로 쓴다. `project-ci.yml`의 `reuse_images` input(기본 `false`)으로 켠다. 위 verified-tree 조건을 모두 만족해 Security·language CI가 재사용되는 push에서만 동작한다.
+
+```text
+- verified-tree가 재사용된 default branch push다 (scope=checks)
+- 근거 dev run에 그 service의 `Docker <service>` job이 success로 있다
+→ 그 service의 job은 빌드하지 않는다. 이름은 그대로 `Docker <service>`이고 label은
+  gharp-image-<run>-<attempt>, gharp-scratch-<service>, gharp-reuse-<service>다(gharp-service-* 없음)
+→ 나머지 service는 지금처럼 빌드하고 sealed bundle을 낸다
+```
+
+`gharp-reuse-<service>` label은 힌트일 뿐이다. gharp(trusted manager와 deployer)는 label·job 이름·step 출력을 믿지 않고 같은 tree의 성공한 dev push run, 같은 reusable workflow commit, 그 run의 service image job, dev promotion 기록(그 job이 만든 것), 그리고 image id 동일성을 스스로 다시 증명한다([gharp `docs/trusted-deployer.md`](https://github.com/Mooner510/gharp/blob/master/docs/trusted-deployer.md)). 하나라도 증명되지 않으면 그 run은 아무것도 promotion하지 않는다(이미 빌드 없이 끝난 run이므로 build로 되돌아갈 수 없다).
+
+- **순서:** 이 input은 image 승격을 지원하는 gharp가 manager와 deployer에 모두 설치된 뒤에만 켠다. 지원하지 않는 gharp는 `gharp-reuse-*` job을 promotion 대상으로 보지 않아 production promotion이 생기지 않는다.
+- **끄기:** 기본값을 `false`로 되돌리거나 caller가 `reuse_images: false`를 넘기면 모든 service를 빌드한다.
+- `project deploy`는 영향받지 않는다. 승격된 promotion은 production revision으로 기록되고(image label의 revision은 dev commit이다), `Docker <service>` job은 success다. 이 이름의 job을 skipped로 남기지 않는다(CLI가 service job 성공을 요구한다).
 
 Public/fork/untrusted pull request는 self-hosted runner에서 checkout/build하지 않는다. Canonical CI의 최초 contract job이 caller repository ownership을 확인한 뒤에만 trusted source code를 실행한다.
 
