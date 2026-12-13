@@ -86,6 +86,7 @@ jobs:
           artifacts: ${{ steps.contract.outputs.artifacts }}
           force_all: ${{ inputs.force_all }}
           diff_base: ${{ inputs.diff_base }}
+          yq: ${{ steps.contract.outputs.yq_path }}
 
       - name: Resolve branch execution mode
         id: mode
