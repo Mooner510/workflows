@@ -522,12 +522,20 @@ runs:
             fi
           fi
 
+          workflow_only=false
           if [[ "$affected" != "true" ]]; then
             catalog_hits=()
+            workflow_hit=false
             while IFS= read -r changed; do
-              if [[ "$changed" == ".github/workflows/"* || "$changed" == ".github/actions/"* ]]; then
+              if [[ "$changed" == ".github/actions/"* ]]; then
                 affected=true
                 break
+              fi
+              # A consumer workflow edit still validates the language/migration CI, but it cannot change
+              # what a service image contains: remember it instead of marking the component affected
+              # outright, so that a workflow-only change does not rebuild every service image.
+              if [[ "$changed" == ".github/workflows/"* ]]; then
+                workflow_hit=true
               fi
 
               watched=false
@@ -548,7 +556,7 @@ runs:
               fi
             done <"$changed_file_list"
 
-            if [[ "$affected" != "true" ]] && (( ${#catalog_hits[@]} > 0 )); then
+            if [[ "$affected" != "true" && "$workflow_hit" != "true" ]] && (( ${#catalog_hits[@]} > 0 )); then
               if catalog_keeps_component "$component" "${catalog_hits[@]}"; then
                 affected=true
                 catalog_kept+=("$name")
@@ -556,10 +564,20 @@ runs:
                 catalog_dropped+=("$name")
               fi
             fi
+
+            if [[ "$affected" != "true" && "$workflow_hit" == "true" ]]; then
+              affected=true
+              workflow_only=true
+            fi
           fi
 
           if [[ "$affected" == "true" ]]; then
             component="$(jq -c --argjson migration_changed "$migration_changed" '.migration_changed = $migration_changed' <<<"$component")"
+            if [[ "$workflow_only" == "true" ]]; then
+              # Affected only through a consumer workflow edit: validate it, but select none of its services.
+              component="$(jq -c '.deploy_services = [] | .deploy_service_watches = {}' <<<"$component")"
+              echo "Workflow change only: $name is validated, its services are not rebuilt"
+            fi
             selected="$(jq -c --argjson component "$component" '. + [$component]' <<<"$selected")"
             echo "Affected: $name ($(jq -r '.path' <<<"$component"))"
           fi
@@ -855,7 +873,9 @@ runs:
             fi
             if [[ "$service_affected" != "true" ]]; then
               while IFS= read -r changed; do
-                if [[ "$changed" == ".github/workflows/"* || "$changed" == ".github/actions/"* ]]; then
+                # A consumer workflow edit (.github/workflows/) validates the language/migration CI and
+                # Security only; it never changes what a service image contains. Local actions still do.
+                if [[ "$changed" == ".github/actions/"* ]]; then
                   service_affected=true
                   break
                 fi
@@ -885,7 +905,7 @@ runs:
 
           if [[ "$artifact_affected" != "true" ]]; then
             while IFS= read -r changed; do
-              if [[ "$changed" == ".github/workflows/"* || "$changed" == ".github/actions/"* ]]; then
+              if [[ "$changed" == ".github/actions/"* ]]; then
                 artifact_affected=true
                 break
               fi

@@ -103,6 +103,18 @@ class StacksDiffTest(unittest.TestCase):
         self.assertEqual(selected["services"], services, selected["log"])
         self.assertIn("every configured component and service is affected", selected["log"])
 
+    def test_consumer_workflow_edit_validates_components_but_builds_no_image(self):
+        selected = self.detect(contract(), contract(), head_files={".github/workflows/ci.yml": "permissions: {}\n"})
+        self.assertEqual(selected["components"], ALL_COMPONENTS, selected["log"])
+        self.assertEqual(selected["services"], [], selected["log"])
+        self.assertEqual(selected["artifacts"], [], selected["log"])
+        self.assertEqual(selected["has_changes"], "true")
+
+    def test_local_action_edit_still_affects_every_service(self):
+        selected = self.detect(contract(), contract(), head_files={".github/actions/x/action.yml": "name: x\n"})
+        self.assertEqual(selected["components"], ALL_COMPONENTS, selected["log"])
+        self.assertEqual(selected["services"], ALL_SERVICES, selected["log"])
+
     def test_new_service_affects_only_its_component_and_itself(self):
         head = contract(services=contract()["services"] + [service("svc-c", "c")])
         selected = self.detect(contract(), head)
