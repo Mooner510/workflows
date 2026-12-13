@@ -17,6 +17,10 @@ inputs:
     description: Optional trusted ancestor SHA used by explicit maintenance CI dispatches.
     required: false
     default: ''
+  yq:
+    description: Path to the verified yq binary that config/load used (its yq_path output). Needed to read the base revision of .github/stacks.yml; when it is empty, a stacks contract change marks everything as affected.
+    required: false
+    default: ''
 
 outputs:
   all_components:
@@ -49,6 +53,7 @@ runs:
         PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         PUSH_BEFORE_SHA: ${{ github.event.before }}
         DIFF_BASE: ${{ inputs.diff_base }}
+        YQ_BIN: ${{ inputs.yq }}
         CATALOG_IMPACT_SCRIPT: ${{ github.action_path }}/catalog_impact.py
       run: |
         set -euo pipefail
@@ -274,9 +279,120 @@ runs:
           echo "No reliable diff base for event '$EVENT_NAME'; every configured component is affected."
         fi
 
-        if [[ "$force_all" != "true" ]] && grep -Eq '^\.github/stacks\.(yml|yaml|json)$' "$changed_file_list"; then
-          force_all=true
-          echo "Stacks contract changed: every configured component and service is affected."
+        json_has() {
+          jq -e --arg name "$2" 'index($name) != null' <<<"$1" >/dev/null
+        }
+
+        # A change to the stacks contract only affects what the change touches: a component whose own
+        # entry changed or was added, a service whose entry changed or was added (with its component),
+        # and an artifact whose entry changed or was added. Removed entries need no build. The comparison
+        # is per entry (key order and comments do not count). Anything else, such as the top-level keys
+        # (version, go_private_patterns), a contract that cannot be read at the diff base or an entry that
+        # cannot be classified, returns 1 so the caller keeps the safe "everything is affected" behaviour.
+        forced_components='[]'
+        forced_migration_components='[]'
+        forced_services='[]'
+        forced_artifacts='[]'
+
+        stacks_contract_impact() {
+          local contract_path="$1"
+          local base_json head_json impact fallback
+          if [[ -z "$diff_from" || -z "$diff_to" ]]; then
+            echo "Stacks contract diff unavailable: no diff base."
+            return 1
+          fi
+          if [[ -z "${YQ_BIN:-}" || ! -x "$YQ_BIN" ]]; then
+            echo "Stacks contract diff unavailable: the yq binary was not provided."
+            return 1
+          fi
+          if ! git cat-file -e "${diff_from}:${contract_path}" 2>/dev/null; then
+            echo "Stacks contract diff unavailable: $contract_path does not exist at the diff base."
+            return 1
+          fi
+          if ! git cat-file -e "${diff_to}:${contract_path}" 2>/dev/null; then
+            echo "Stacks contract diff unavailable: $contract_path does not exist at the current revision."
+            return 1
+          fi
+          base_json="$(git show "${diff_from}:${contract_path}" | "$YQ_BIN" -o=json '.' | jq -c '.')" || {
+            echo "Stacks contract diff unavailable: the base $contract_path could not be parsed."
+            return 1
+          }
+          head_json="$(git show "${diff_to}:${contract_path}" | "$YQ_BIN" -o=json '.' | jq -c '.')" || {
+            echo "Stacks contract diff unavailable: the current $contract_path could not be parsed."
+            return 1
+          }
+
+          impact="$(jq -cn --argjson base "$base_json" --argjson head "$head_json" '
+            def list($contract; $key): if ($contract | has($key)) then $contract[$key] else [] end;
+            def sound($contract):
+              ($contract | type) == "object"
+              and all(("components", "services", "artifacts"); . as $key
+                | list($contract; $key)
+                | type == "array"
+                  and all(.[]; type == "object" and (.name | type) == "string")
+                  and ((map(.name) | unique | length) == length));
+            def globals($contract): $contract | del(.components, .services, .artifacts);
+            def by_name: map({key: .name, value: .}) | from_entries;
+            def changed($before; $after): ($before | by_name) as $index | [$after[] | select($index[.name] != .)];
+
+            if (sound($base) and sound($head)) | not then
+              {fallback: "the contract shape is not recognised"}
+            elif globals($base) != globals($head) then
+              {fallback: "a top-level contract setting changed"}
+            else
+              changed(list($base; "components"); list($head; "components")) as $components
+              | changed(list($base; "services"); list($head; "services")) as $services
+              | changed(list($base; "artifacts"); list($head; "artifacts")) as $artifacts
+              | (list($base; "services") | by_name) as $base_services
+              | if all($services[]; (.component | type) == "string") | not then
+                  {fallback: "a changed service does not name its component"}
+                else
+                  ($components | map(.name)) as $own
+                  | {
+                      fallback: null,
+                      components: (
+                        $own
+                        + ($services | map(.component))
+                        + [$services[] | $base_services[.name].component // empty | select(type == "string")]
+                        | unique | sort
+                      ),
+                      migration_components: ($own | sort),
+                      services: (
+                        ($services | map(.name))
+                        + [list($head; "services")[] | select((.component | type) == "string" and (.component as $component | $own | index($component) != null)) | .name]
+                        | unique | sort
+                      ),
+                      artifacts: ($artifacts | map(.name) | sort)
+                    }
+                end
+            end
+          ')" || {
+            echo "Stacks contract diff unavailable: the contract comparison failed."
+            return 1
+          }
+
+          fallback="$(jq -r '.fallback // empty' <<<"$impact")"
+          if [[ -n "$fallback" ]]; then
+            echo "Stacks contract diff cannot be narrowed: $fallback."
+            return 1
+          fi
+
+          forced_components="$(jq -c '.components' <<<"$impact")"
+          forced_migration_components="$(jq -c '.migration_components' <<<"$impact")"
+          forced_services="$(jq -c '.services' <<<"$impact")"
+          forced_artifacts="$(jq -c '.artifacts' <<<"$impact")"
+          echo "Stacks contract changed: only the entries that differ from the diff base are affected."
+          echo "  components: $forced_components"
+          echo "  services: $forced_services"
+          echo "  artifacts: $forced_artifacts"
+        }
+
+        stacks_changed="$(grep -E '^\.github/stacks\.(yml|yaml|json)$' "$changed_file_list" || true)"
+        if [[ "$force_all" != "true" && -n "$stacks_changed" ]]; then
+          if [[ "$(wc -l <<<"$stacks_changed")" -ne 1 ]] || ! stacks_contract_impact "$stacks_changed"; then
+            force_all=true
+            echo "Stacks contract changed: every configured component and service is affected."
+          fi
         fi
 
         if [[ "$force_all" != "true" ]]; then
@@ -371,9 +487,18 @@ runs:
             fi
           fi
 
+          if [[ "$migration_engine" != "none" && "$migration_changed" != "true" ]] && json_has "$forced_migration_components" "$name"; then
+            migration_changed=true
+          fi
+
           if [[ "$migration_changed" == "true" ]]; then
             affected=true
             echo "Migration affected: $name"
+          fi
+
+          if [[ "$affected" != "true" ]] && json_has "$forced_components" "$name"; then
+            affected=true
+            echo "Stacks contract affected: $name"
           fi
 
           if [[ "$affected" != "true" && "$force_all" != "true" ]]; then
@@ -725,6 +850,9 @@ runs:
           while IFS= read -r service; do
             [[ -n "$service" ]] || continue
             service_affected="$force_all"
+            if [[ "$service_affected" != "true" ]] && json_has "$forced_services" "$service"; then
+              service_affected=true
+            fi
             if [[ "$service_affected" != "true" ]]; then
               while IFS= read -r changed; do
                 if [[ "$changed" == ".github/workflows/"* || "$changed" == ".github/actions/"* ]]; then
@@ -751,6 +879,9 @@ runs:
           artifact_name="$(jq -r '.name' <<<"$artifact")"
           artifact_path="$(jq -r '.path' <<<"$artifact")"
           artifact_affected="$force_all"
+          if [[ "$artifact_affected" != "true" ]] && json_has "$forced_artifacts" "$artifact_name"; then
+            artifact_affected=true
+          fi
 
           if [[ "$artifact_affected" != "true" ]]; then
             while IFS= read -r changed; do

@@ -335,7 +335,7 @@ Database-aware CI는 Gharp가 job마다 생성하는 단일 disposable PostgreSQ
 
 `postgres_test: true`인 Go application integration test도 같은 job-scoped PostgreSQL을 사용한다. Repository runner는 Docker/Podman runtime socket이나 host PostgreSQL에 접근하지 않는다.
 
-Explicit maintenance dispatch의 `diff_base`는 full 40-character ancestor SHA만 허용하며 실제 `diff_base..HEAD` change detection에 사용한다. `.github/stacks.yml`이 변경되면 contract 자체가 달라졌으므로 모든 declared component/service를 affected 처리한다.
+Explicit maintenance dispatch의 `diff_base`는 full 40-character ancestor SHA만 허용하며 실제 `diff_base..HEAD` change detection에 사용한다. `.github/stacks.yml`이 변경되면 detector는 diff base의 contract와 현재 revision의 contract를 entry 단위로 비교하고(config/load가 검증한 같은 `yq`를 `yq_path` output으로 받아 사용), 바뀐 entry만 affected 처리한다. 새로 추가되었거나 내용이 바뀐 component는 그 component만, 새 service나 바뀐 service는 그 service와 소유 component(service의 `component`가 바뀌었으면 이전 component도)만, 새 artifact나 바뀐 artifact는 그 artifact만 affected다. component entry가 바뀌면 그 component의 모든 service도 affected다. 삭제된 entry는 빌드할 대상이 없으므로 아무것도 affected로 만들지 않는다. 키 순서나 주석만 바뀐 경우도 변경으로 보지 않는다. `version`, `go_private_patterns` 같은 top-level 설정이 바뀌었거나, diff base에 contract가 없거나 파싱되지 않거나, 분류할 수 없는 경우(`yq` 미제공, 형태 불명)는 지금처럼 모든 declared component/service를 affected 처리한다(fail-safe). 이 결과는 일반 path 기반 감지와 합쳐진다.
 
 Public/fork/untrusted pull request는 self-hosted runner에서 checkout/build하지 않는다. Canonical CI의 최초 contract job이 caller repository ownership을 확인한 뒤에만 trusted source code를 실행한다.
 

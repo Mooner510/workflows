@@ -10,6 +10,9 @@ outputs:
     value: ${{ steps.load.outputs.artifacts }}
   go_private_patterns:
     value: ${{ steps.load.outputs.go_private_patterns }}
+  yq_path:
+    description: Verified yq binary used to parse the contract; the detector reuses it to diff the contract against its base.
+    value: ${{ steps.load.outputs.yq_path }}
 
 runs:
   using: composite
@@ -470,4 +473,5 @@ runs:
           echo "services=$normalized_services"
           echo "artifacts=$normalized_artifacts"
           echo "go_private_patterns=$go_private_patterns"
+          echo "yq_path=$yq"
         } >>"$GITHUB_OUTPUT"
