@@ -26,6 +26,14 @@ inputs:
   image_services:
     description: JSON array of Docker services this run would build.
     required: true
+  services:
+    description: JSON array of every declared service (objects with a name). Only read to decide image reuse.
+    required: false
+    default: '[]'
+  reuse_images:
+    description: Also report which Docker images a push to the default branch may take over from the trusted dev run (needs a gharp that promotes reused images).
+    required: false
+    default: 'false'
   token:
     description: GITHUB_TOKEN used to read run metadata (read-only; needs actions:read granted by the caller).
     required: true
@@ -41,6 +49,9 @@ outputs:
   scope:
     description: none, checks (Security and language CI) or all (also Docker image jobs).
     value: ${{ steps.decide.outputs.scope }}
+  image_services:
+    description: JSON array of the services whose image a push to the default branch takes over from the dev run instead of building it.
+    value: ${{ steps.decide.outputs.image_services }}
   tree:
     value: ${{ steps.decide.outputs.tree }}
   run_id:
@@ -64,6 +75,8 @@ runs:
         CI_TARGETS: ${{ inputs.ci_targets }}
         CI_GROUPS: ${{ inputs.ci_groups }}
         IMAGE_SERVICES: ${{ inputs.image_services }}
+        ALL_SERVICES: ${{ inputs.services }}
+        REUSE_IMAGES: ${{ inputs.reuse_images }}
         REUSE_API_TOKEN: ${{ inputs.token }}
         WAIT_SECONDS: ${{ fromJSON(inputs.wait_minutes || '0') * 60 }}
         EVENT_NAME: ${{ github.event_name }}
@@ -77,7 +90,7 @@ runs:
         set -euo pipefail
         command -v python3 >/dev/null || {
           echo "Verified-tree reuse: python3 is unavailable; every required job runs."
-          printf 'reused=false\nscope=none\nreason=python3 is unavailable\n' >>"$GITHUB_OUTPUT"
+          printf 'reused=false\nscope=none\nimage_services=[]\nreason=python3 is unavailable\n' >>"$GITHUB_OUTPUT"
           exit 0
         }
         python3 "$REUSE_SCRIPT"

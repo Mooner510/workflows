@@ -183,6 +183,7 @@ class ReuseTest(unittest.TestCase):
             "CI_TARGETS": json.dumps(list(CI_GROUPS)),
             "CI_GROUPS": json.dumps(CI_GROUPS),
             "IMAGE_SERVICES": json.dumps(["api"]),
+            "ALL_SERVICES": json.dumps([{"name": "api"}, {"name": "web"}]),
             "WAIT_SECONDS": "0",
             "POLL_SECONDS": "1",
         }
@@ -255,6 +256,62 @@ class ReuseTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assert_reused(outputs, "checks")
         self.assertIn("waiting", result.stdout)
+
+    # --- image reuse ---------------------------------------------------------------------------
+
+    def image_services(self, outputs):
+        return json.loads(outputs["image_services"])
+
+    def test_images_are_not_taken_over_unless_asked_for(self):
+        result, outputs = self.run_script()
+        self.assert_reused(outputs, "checks")
+        self.assertEqual(self.image_services(outputs), [])
+
+    def test_a_push_takes_over_the_images_the_verified_run_built(self):
+        self.api.jobs_by_run[500] = [job("Security"), job("Python 3.14.8"), job("Docker api"), job("Docker web"), job("Verify")]
+        result, outputs = self.run_script(REUSE_IMAGES="true")
+        self.assert_reused(outputs, "checks")
+        self.assertEqual(self.image_services(outputs), ["api", "web"])
+        self.assertIn("taken over", result.stdout)
+
+    def test_only_services_with_a_successful_docker_job_are_taken_over(self):
+        for conclusion in ("failure", "skipped", "cancelled"):
+            with self.subTest(conclusion=conclusion):
+                self.api.jobs_by_run[500] = [job("Security"), job("Python 3.14.8"), job("Docker api"), job("Docker web", conclusion)]
+                result, outputs = self.run_script(REUSE_IMAGES="true")
+                self.assert_reused(outputs, "checks")
+                self.assertEqual(self.image_services(outputs), ["api"])
+
+    def test_a_verified_run_without_docker_jobs_takes_over_nothing(self):
+        self.api.jobs_by_run[500] = [job("Security"), job("Python 3.14.8")]
+        result, outputs = self.run_script(REUSE_IMAGES="true")
+        self.assert_reused(outputs, "checks")
+        self.assertEqual(self.image_services(outputs), [])
+
+    def test_undeclared_services_are_never_taken_over(self):
+        self.api.jobs_by_run[500] = [job("Security"), job("Python 3.14.8"), job("Docker ghost")]
+        result, outputs = self.run_script(REUSE_IMAGES="true")
+        self.assertEqual(self.image_services(outputs), [])
+
+    def test_a_pull_request_reports_no_image_takeover(self):
+        self.api.own_run = workflow_run(OWN_RUN_ID, self.dev, event="pull_request", head_branch="dev", status="in_progress", conclusion=None)
+        result, outputs = self.run_script(
+            REUSE_IMAGES="true", EVENT_NAME="pull_request", REF_NAME="1/merge", BASE_REF="master", HEAD_REPOSITORY=REPO, HEAD_SHA=self.dev
+        )
+        self.assert_reused(outputs, "all")
+        self.assertEqual(self.image_services(outputs), [])
+
+    def test_no_image_takeover_without_reuse_of_the_checks(self):
+        self.api.runs_by_sha[self.dev][0]["conclusion"] = "failure"
+        self.api.jobs_by_run[500] = FULL_JOBS
+        result, outputs = self.run_script(REUSE_IMAGES="true")
+        self.assert_full_run(result, outputs)
+        self.assertEqual(self.image_services(outputs), [])
+
+    def test_garbage_service_input_runs_everything(self):
+        result, outputs = self.run_script(REUSE_IMAGES="true", ALL_SERVICES="not json")
+        self.assert_full_run(result, outputs)
+        self.assertEqual(self.image_services(outputs), [])
 
     # --- reuse must not apply ------------------------------------------------------------------
 
@@ -418,7 +475,7 @@ class ExecutionModeTest(unittest.TestCase):
 
     SERVICES = json.dumps([{"name": "api"}, {"name": "web"}])
 
-    def mode(self, event, reuse_scope, ref="master", base_ref=""):
+    def mode(self, event, reuse_scope, ref="master", base_ref="", reuse_images=None):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "output"
             output.write_text("", encoding="utf-8")
@@ -437,6 +494,8 @@ class ExecutionModeTest(unittest.TestCase):
                 "HAS_CHANGES": "true",
                 "REUSE_SCOPE": reuse_scope,
             }
+            if reuse_images is not None:
+                env["REUSE_IMAGE_SERVICES"] = reuse_images
             script = workflow_step_script("project-ci.yml", "Resolve branch execution mode")
             result = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -465,6 +524,34 @@ class ExecutionModeTest(unittest.TestCase):
         self.assertEqual(values["ci_required"], "false")
         self.assertEqual(values["image_required"], "false")
         self.assertEqual(values["promotion_required"], "false")
+
+    def reused_images(self, *args, **kwargs):
+        return json.loads(self.mode(*args, **kwargs)["reuse_image_services"])
+
+    def test_images_are_built_unless_the_verified_run_covers_them(self):
+        self.assertEqual(self.reused_images("push", "checks"), [])
+        self.assertEqual(self.reused_images("push", "checks", reuse_images=""), [])
+        self.assertEqual(self.reused_images("push", "none", reuse_images='["api"]'), [])
+        self.assertEqual(self.reused_images("push", "", reuse_images='["api"]'), [])
+
+    def test_a_push_with_reused_checks_takes_over_the_listed_services(self):
+        values = self.mode("push", "checks", reuse_images='["web","api"]')
+        self.assertEqual(json.loads(values["reuse_image_services"]), ["api", "web"])
+        # the job (and its name) still exists for every service, and the promotion handoff is still required
+        self.assertEqual(json.loads(values["image_services"]), ["api", "web"])
+        self.assertEqual(values["image_required"], "true")
+        self.assertEqual(values["promotion_required"], "true")
+
+    def test_only_declared_well_formed_services_are_taken_over(self):
+        self.assertEqual(self.reused_images("push", "checks", reuse_images='["api","ghost","Bad_Name",7,null]'), ["api"])
+        for broken in ("not json", '{"api":1}', "["):
+            with self.subTest(broken=broken):
+                self.assertEqual(self.reused_images("push", "checks", reuse_images=broken), [])
+
+    def test_a_pull_request_or_a_non_default_branch_never_takes_images_over(self):
+        self.assertEqual(self.reused_images("pull_request", "all", ref="1/merge", base_ref="master", reuse_images='["api"]'), [])
+        self.assertEqual(self.reused_images("push", "checks", ref="dev", reuse_images='["api"]'), [])
+        self.assertEqual(self.reused_images("workflow_dispatch", "checks", reuse_images='["api"]'), [])
 
     def test_reuse_never_touches_ci_only_artifacts(self):
         script = workflow_step_script("project-ci.yml", "Resolve branch execution mode")
@@ -495,6 +582,40 @@ class WorkflowShapeTest(unittest.TestCase):
         step = text.split("id: reuse", 1)[1].split("- name:", 1)[0]
         self.assertIn("continue-on-error: true", step)
         self.assertIn("ci/reuse@v1", step)
+
+    def image_job(self):
+        text = (WORKFLOWS / "project-ci.yml").read_text(encoding="utf-8")
+        return text.split("\n  images:\n", 1)[1].split("\n  artifacts:\n", 1)[0]
+
+    def test_image_reuse_is_off_by_default_and_passed_to_the_reuse_step(self):
+        text = (WORKFLOWS / "project-ci.yml").read_text(encoding="utf-8")
+        declaration = text.split("      reuse_images:\n", 1)[1].split("    secrets:", 1)[0]
+        self.assertIn("type: boolean", declaration)
+        self.assertIn("default: false", declaration)
+        step = text.split("id: reuse", 1)[1].split("- name:", 1)[0]
+        self.assertIn("reuse_images: ${{ inputs.reuse_images }}", step)
+
+    def test_a_taken_over_image_job_keeps_its_name_and_builds_nothing(self):
+        block = self.image_job()
+        self.assertIn("name: Docker ${{ matrix.service }}", block)
+        self.assertIn("service: ${{ fromJSON(needs.contract.outputs.image_services) }}", block)
+        self.assertIn("gharp-reuse-{2}", block)
+        guard = "contains(fromJSON(needs.contract.outputs.reuse_image_services), matrix.service)"
+        steps = block.split("\n    steps:\n", 1)[1]
+        for step in re.split(r"(?m)^      - name: ", steps)[1:]:
+            title = step.split("\n", 1)[0]
+            condition = re.search(r"(?m)^        if: (.*)$", step)
+            self.assertIsNotNone(condition, title)
+            if title == "Take over the verified dev image":
+                self.assertEqual(condition.group(1), guard)
+            else:
+                self.assertIn("!" + guard, condition.group(1).strip('"'), title)
+
+    def test_a_taken_over_job_cannot_carry_the_label_that_makes_gharp_expect_a_bundle(self):
+        runs_on = next(line for line in self.image_job().splitlines() if "runs-on:" in line)
+        reuse_labels = runs_on.split("&&", 1)[1].split("||", 1)[0]
+        self.assertIn("gharp-reuse-{2}", reuse_labels)
+        self.assertNotIn("gharp-service", reuse_labels)
 
     def test_the_semgrep_gate_keeps_its_pinned_image_and_per_run_nonce(self):
         text = (ACTIONS / "ci/security/action.yml").read_text(encoding="utf-8")
