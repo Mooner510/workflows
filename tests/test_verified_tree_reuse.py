@@ -503,5 +503,27 @@ class WorkflowShapeTest(unittest.TestCase):
         self.assertIn('RUN test -n "$SCAN_NONCE" && semgrep scan', text)
 
 
+class ExpressionSyntaxTest(unittest.TestCase):
+    """GitHub expressions have no arithmetic operators; one in a composite action breaks every caller at load time."""
+
+    EXPRESSION = re.compile(r"\$\{\{(.*?)\}\}", re.S)
+
+    def test_no_arithmetic_in_expressions(self):
+        files = sorted(ACTIONS.rglob("action.yml")) + sorted(WORKFLOWS.glob("*.yml"))
+        self.assertTrue(files)
+        offenders = []
+        for path in files:
+            for expression in self.EXPRESSION.findall(path.read_text(encoding="utf-8")):
+                bare = re.sub(r"'[^']*'", "''", expression)  # operators inside string literals are fine
+                if re.search(r"[*/%]|\s\+\s", bare):
+                    offenders.append(f"{path.relative_to(ROOT)}: ${{{{{expression.strip()}}}}}")
+        self.assertEqual(offenders, [])
+
+    def test_wait_minutes_become_seconds_in_the_shell(self):
+        text = (ACTIONS / "ci/reuse/action.yml").read_text(encoding="utf-8")
+        self.assertIn("WAIT_MINUTES: ${{ inputs.wait_minutes }}", text)
+        self.assertIn("WAIT_SECONDS=$((WAIT_MINUTES * 60))", text)
+
+
 if __name__ == "__main__":
     unittest.main()
