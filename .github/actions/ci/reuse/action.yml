@@ -1,0 +1,83 @@
+name: Reuse verified tree
+description: Decide whether a promotion to the default branch can reuse the result of a trusted dev push run that verified the same git tree.
+
+inputs:
+  enabled:
+    description: Set to false to always run every job.
+    required: false
+    default: 'true'
+  force_all:
+    description: Explicit maintenance runs validate everything.
+    required: false
+    default: 'false'
+  diff_base:
+    description: Explicit maintenance runs validate everything.
+    required: false
+    default: ''
+  security_required:
+    description: Whether this run would run the Security job.
+    required: true
+  ci_targets:
+    description: JSON array of CI matrix targets this run would run.
+    required: true
+  ci_groups:
+    description: JSON object of CI groups by target (for the job display names).
+    required: true
+  image_services:
+    description: JSON array of Docker services this run would build.
+    required: true
+  token:
+    description: GITHUB_TOKEN used to read run metadata (read-only; needs actions:read granted by the caller).
+    required: true
+  wait_minutes:
+    description: Longest time to wait for a still-running trusted run of the same tree.
+    required: false
+    default: '8'
+
+outputs:
+  reused:
+    description: true when a trusted run verified the same tree.
+    value: ${{ steps.decide.outputs.reused }}
+  scope:
+    description: none, checks (Security and language CI) or all (also Docker image jobs).
+    value: ${{ steps.decide.outputs.scope }}
+  tree:
+    value: ${{ steps.decide.outputs.tree }}
+  run_id:
+    value: ${{ steps.decide.outputs.run_id }}
+  run_url:
+    value: ${{ steps.decide.outputs.run_url }}
+  reason:
+    value: ${{ steps.decide.outputs.reason }}
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve verified tree
+      id: decide
+      shell: bash
+      env:
+        REUSE_ENABLED: ${{ inputs.enabled }}
+        FORCE_ALL: ${{ inputs.force_all }}
+        DIFF_BASE: ${{ inputs.diff_base }}
+        SECURITY_REQUIRED: ${{ inputs.security_required }}
+        CI_TARGETS: ${{ inputs.ci_targets }}
+        CI_GROUPS: ${{ inputs.ci_groups }}
+        IMAGE_SERVICES: ${{ inputs.image_services }}
+        REUSE_API_TOKEN: ${{ inputs.token }}
+        WAIT_SECONDS: ${{ fromJSON(inputs.wait_minutes || '0') * 60 }}
+        EVENT_NAME: ${{ github.event_name }}
+        REF_NAME: ${{ github.ref_name }}
+        BASE_REF: ${{ github.base_ref }}
+        HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        REUSE_SCRIPT: ${{ github.action_path }}/verified_tree.py
+      run: |
+        set -euo pipefail
+        command -v python3 >/dev/null || {
+          echo "Verified-tree reuse: python3 is unavailable; every required job runs."
+          printf 'reused=false\nscope=none\nreason=python3 is unavailable\n' >>"$GITHUB_OUTPUT"
+          exit 0
+        }
+        python3 "$REUSE_SCRIPT"

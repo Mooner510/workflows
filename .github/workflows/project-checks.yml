@@ -96,6 +96,7 @@ jobs:
           components: ${{ steps.contract.outputs.components }}
           force_all: ${{ inputs.force_all }}
           diff_base: ${{ inputs.diff_base }}
+          yq: ${{ steps.contract.outputs.yq_path }}
 
       - name: Resolve verification mode
         id: mode

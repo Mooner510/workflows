@@ -13,13 +13,19 @@ on:
         required: false
         type: boolean
         default: false
+      reuse_verified:
+        description: Reuse the result of a trusted dev push run that verified the same git tree (promotions to the default branch only).
+        required: false
+        type: boolean
+        default: true
     secrets:
       CI_PRIVATE_REPO_TOKEN:
         description: Optional read-only token for declared private Go/Node dependencies.
         required: false
 
-permissions:
-  contents: read
+# No workflow-level permissions: the Contract job reads run metadata for verified-tree reuse, so it
+# keeps the caller's token permissions (contents: read, plus actions: read when the caller grants it).
+# Every other job is pinned to contents: read below.
 
 concurrency:
   group: canonical-ci-${{ github.repository }}-${{ github.ref }}
@@ -29,7 +35,8 @@ jobs:
   contract:
     name: Contract
     runs-on: [self-hosted, linux, "gharp-contract-${{ github.run_id }}-${{ github.run_attempt }}"]
-    timeout-minutes: 10
+    # Up to 8 minutes may be spent waiting for a running dev push run of the same tree (verified-tree reuse).
+    timeout-minutes: 20
     outputs:
       components: ${{ steps.contract.outputs.components }}
       services: ${{ steps.contract.outputs.services }}
@@ -49,6 +56,9 @@ jobs:
       artifact_required: ${{ steps.mode.outputs.artifact_required }}
       ci_required: ${{ steps.mode.outputs.ci_required }}
       security_required: ${{ steps.mode.outputs.security_required }}
+      reuse_scope: ${{ steps.reuse.outputs.scope }}
+      reuse_run_id: ${{ steps.reuse.outputs.run_id }}
+      reuse_run_url: ${{ steps.reuse.outputs.run_url }}
 
     steps:
       - name: Enforce trusted self-hosted execution
@@ -86,6 +96,22 @@ jobs:
           artifacts: ${{ steps.contract.outputs.artifacts }}
           force_all: ${{ inputs.force_all }}
           diff_base: ${{ inputs.diff_base }}
+          yq: ${{ steps.contract.outputs.yq_path }}
+
+      - name: Reuse the result of a verified identical tree
+        id: reuse
+        # Fail-safe: a failure here only means every job runs, as it did before this step existed.
+        continue-on-error: true
+        uses: Mooner510/workflows/.github/actions/ci/reuse@v1
+        with:
+          enabled: ${{ inputs.reuse_verified }}
+          force_all: ${{ inputs.force_all }}
+          diff_base: ${{ inputs.diff_base }}
+          security_required: ${{ steps.detect.outputs.has_changes }}
+          ci_targets: ${{ steps.detect.outputs.ci_targets }}
+          ci_groups: ${{ steps.detect.outputs.ci_groups_by_target }}
+          image_services: ${{ steps.detect.outputs.affected_services }}
+          token: ${{ github.token }}
 
       - name: Resolve branch execution mode
         id: mode
@@ -101,6 +127,7 @@ jobs:
           ARTIFACTS_JSON: ${{ steps.contract.outputs.artifacts }}
           CI_TARGETS: ${{ steps.detect.outputs.ci_targets }}
           HAS_CHANGES: ${{ steps.detect.outputs.has_changes }}
+          REUSE_SCOPE: ${{ steps.reuse.outputs.scope }}
         run: |
           set -euo pipefail
 
@@ -147,6 +174,23 @@ jobs:
           if [[ "$CI_TARGETS" == "[]" ]]; then ci_required=false; else ci_required=true; fi
           if [[ "$HAS_CHANGES" == "true" ]]; then security_required=true; else security_required=false; fi
 
+          # A trusted dev push run already verified this exact tree (ci/reuse). Security and language CI
+          # have nothing new to check. The pull request into the default branch (scope "all") also reuses
+          # the Docker image build/scan; a push to the default branch still builds its images because the
+          # promotion handoff needs this run's own sealed bundles. CI-only OCI artifacts always run.
+          case "$REUSE_SCOPE" in
+            checks)
+              security_required=false
+              ci_required=false
+              ;;
+            all)
+              security_required=false
+              ci_required=false
+              image_required=false
+              promotion_required=false
+              ;;
+          esac
+
           {
             echo "environment=$environment"
             echo "image_required=$image_required"
@@ -163,6 +207,8 @@ jobs:
     needs: contract
     if: needs.contract.outputs.security_required == 'true'
     runs-on: [self-hosted, linux, "gharp-security-${{ github.run_id }}-${{ github.run_attempt }}"]
+    permissions:
+      contents: read
     timeout-minutes: 30
     steps:
       - name: Run security verification
@@ -181,6 +227,8 @@ jobs:
     # matrix job of a run has the same labels, GitHub hands a job to whichever JIT runner
     # registers first, and the job runs with the cache volume launched for another target.
     runs-on: ${{ fromJSON(fromJSON(needs.contract.outputs.ci_groups)[matrix.target].postgres_required && format('["self-hosted","linux","gharp-ci-{0}-{1}","gharp-matrix-{2}","gharp-postgres"]', github.run_id, github.run_attempt, strategy.job-index) || format('["self-hosted","linux","gharp-ci-{0}-{1}","gharp-matrix-{2}"]', github.run_id, github.run_attempt, strategy.job-index)) }}
+    permissions:
+      contents: read
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -212,6 +260,8 @@ jobs:
     needs: contract
     if: needs.contract.outputs.image_required == 'true'
     runs-on: [self-hosted, linux, "gharp-image-${{ github.run_id }}-${{ github.run_attempt }}", "${{ needs.contract.outputs.promotion_required == 'true' && format('gharp-service-{0}', matrix.service) || format('gharp-scratch-{0}', matrix.service) }}"]
+    permissions:
+      contents: read
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -264,6 +314,8 @@ jobs:
     if: needs.contract.outputs.artifact_required == 'true'
     # On a promotable push, gharp seals the bundle and retains it for host installation after verifying the run.
     runs-on: [self-hosted, linux, "gharp-artifact-${{ github.run_id }}-${{ github.run_attempt }}", "${{ needs.contract.outputs.promotion_required == 'true' && format('gharp-retain-{0}', matrix.artifact) || format('gharp-scratch-{0}', matrix.artifact) }}"]
+    permissions:
+      contents: read
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -301,12 +353,16 @@ jobs:
     needs: [contract, security, ci, images, artifacts]
     if: always() && needs.contract.result == 'success'
     runs-on: [self-hosted, linux, "gharp-verify-${{ github.run_id }}-${{ github.run_attempt }}"]
+    permissions:
+      contents: read
     timeout-minutes: 10
 
     steps:
       - name: Require requested verification
         shell: bash
         env:
+          REUSE_SCOPE: ${{ needs.contract.outputs.reuse_scope }}
+          REUSE_RUN_URL: ${{ needs.contract.outputs.reuse_run_url }}
           SECURITY_REQUIRED: ${{ needs.contract.outputs.security_required }}
           CI_REQUIRED: ${{ needs.contract.outputs.ci_required }}
           IMAGE_REQUIRED: ${{ needs.contract.outputs.image_required }}
@@ -317,6 +373,9 @@ jobs:
           ARTIFACT_RESULT: ${{ needs.artifacts.result }}
         run: |
           set -euo pipefail
+          if [[ -n "$REUSE_SCOPE" && "$REUSE_SCOPE" != "none" ]]; then
+            echo "::notice::Reused the verified result of an identical tree ($REUSE_SCOPE): $REUSE_RUN_URL"
+          fi
           if [[ "$SECURITY_REQUIRED" == "true" && "$SECURITY_RESULT" != "success" ]]; then
             echo "::error::Security verification did not succeed ($SECURITY_RESULT)."
             exit 1
