@@ -271,6 +271,16 @@ Load .github/stacks.yml
 → verification + optional canonical image publication + temporary image cleanup
 ```
 
+변경 범위(`ci/detect`)에서 `.github/` 아래 변경은 이렇게 다룬다.
+
+| 변경 | 영향 |
+| --- | --- |
+| `.github/workflows/**` (consumer workflow 편집) | Security와 모든 component의 language/migration CI. **service image와 CI-only OCI artifact는 만들지 않는다** (이미지 내용을 바꿀 수 없다) |
+| `.github/actions/**` (consumer local action) | 모든 component, service, artifact |
+| `.github/stacks.yml` | 바뀐 component/service/artifact entry만. 최상위 key 변경·판독 불가면 전부 |
+
+default branch push는 이 규칙과 별개로 모든 service image를 빌드한다(아래 production promotion 참고).
+
 Security:
 
 ```text
