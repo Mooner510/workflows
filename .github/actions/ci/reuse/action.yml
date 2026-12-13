@@ -65,7 +65,7 @@ runs:
         CI_GROUPS: ${{ inputs.ci_groups }}
         IMAGE_SERVICES: ${{ inputs.image_services }}
         REUSE_API_TOKEN: ${{ inputs.token }}
-        WAIT_SECONDS: ${{ fromJSON(inputs.wait_minutes || '0') * 60 }}
+        WAIT_MINUTES: ${{ inputs.wait_minutes }}
         EVENT_NAME: ${{ github.event_name }}
         REF_NAME: ${{ github.ref_name }}
         BASE_REF: ${{ github.base_ref }}
@@ -80,4 +80,10 @@ runs:
           printf 'reused=false\nscope=none\nreason=python3 is unavailable\n' >>"$GITHUB_OUTPUT"
           exit 0
         }
+        # GitHub expressions have no arithmetic: turn minutes into seconds here.
+        case "${WAIT_MINUTES:-0}" in
+          ''|*[!0-9]*) WAIT_MINUTES=0 ;;
+        esac
+        WAIT_SECONDS=$((WAIT_MINUTES * 60))
+        export WAIT_SECONDS
         python3 "$REUSE_SCRIPT"
