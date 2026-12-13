@@ -281,6 +281,8 @@ Trivy IaC/Dockerfile misconfiguration
 Trivy built-image HIGH/CRITICAL vulnerabilities
 ```
 
+Semgrep은 runner에 컨테이너 runtime socket이 없으므로 격리된 BuildKit에서 digest로 고정한 `semgrep/semgrep` image를 `RUN`으로 실행한다. image layer는 BuildKit이 캐시하므로 run마다 다시 받지 않는다(CI log의 `[1/4] FROM ... CACHED`). `SCAN_NONCE`(run id·attempt)는 BuildKit이 같은 context의 이전 scan 결과를 재사용해 scan을 건너뛰지 못하게 하는 장치이고, 규칙(`p/default`)은 매번 최신을 받는다. 이 구조와 nonce는 바꾸지 않는다. scan에 걸리는 시간(약 30~40초)은 image 준비가 아니라 규칙 다운로드와 실제 검사다.
+
 Image scan은 CI 밖의 후처리가 아니다. Docker build와 built-image Trivy gate까지 성공해야 해당 revision의 CI가 성공한다.
 
 Language CI job names are kept compact and symmetric in the GitHub Actions sidebar:
@@ -336,6 +338,31 @@ Database-aware CI는 Gharp가 job마다 생성하는 단일 disposable PostgreSQ
 `postgres_test: true`인 Go application integration test도 같은 job-scoped PostgreSQL을 사용한다. Repository runner는 Docker/Podman runtime socket이나 host PostgreSQL에 접근하지 않는다.
 
 Explicit maintenance dispatch의 `diff_base`는 full 40-character ancestor SHA만 허용하며 실제 `diff_base..HEAD` change detection에 사용한다. `.github/stacks.yml`이 변경되면 detector는 diff base의 contract와 현재 revision의 contract를 entry 단위로 비교하고(config/load가 검증한 같은 `yq`를 `yq_path` output으로 받아 사용), 바뀐 entry만 affected 처리한다. 새로 추가되었거나 내용이 바뀐 component는 그 component만, 새 service나 바뀐 service는 그 service와 소유 component(service의 `component`가 바뀌었으면 이전 component도)만, 새 artifact나 바뀐 artifact는 그 artifact만 affected다. component entry가 바뀌면 그 component의 모든 service도 affected다. 삭제된 entry는 빌드할 대상이 없으므로 아무것도 affected로 만들지 않는다. 키 순서나 주석만 바뀐 경우도 변경으로 보지 않는다. `version`, `go_private_patterns` 같은 top-level 설정이 바뀌었거나, diff base에 contract가 없거나 파싱되지 않거나, 분류할 수 없는 경우(`yq` 미제공, 형태 불명)는 지금처럼 모든 declared component/service를 affected 처리한다(fail-safe). 이 결과는 일반 path 기반 감지와 합쳐진다.
+
+### Verified-tree reuse (같은 트리는 다시 검사하지 않는다)
+
+default branch로 가는 승격(`dev` → default PR, default branch push)은 `dev` push에서 이미 통과한 것과 git tree가 같은 경우가 대부분이다. 이 경우 같은 코드를 다시 검사하지 않고 그 결과를 재사용한다. 근거는 오직 GitHub Actions API가 보고하는 **이 저장소의 run 결과**이며(`ci/reuse` action, `verified_tree.py`), 아래 조건을 모두 만족할 때만 재사용한다. 하나라도 증명되지 않으면 지금까지처럼 모든 job을 실행한다(fail-safe).
+
+```text
+- 지금 검사하는 commit의 tree hash와 같은 tree를 가진 dev commit의 run이다
+- 그 run은 같은 repository의 `push` event, branch `dev`, 같은 caller workflow 파일, 결론 `success`다
+- 그 run이 resolve한 central reusable workflow commit(`referenced_workflows`)이 지금 run과 같다 (v1이 움직였으면 재사용하지 않는다)
+- 이번 run이 건너뛸 모든 job(Security, 해당 language CI target, PR이면 Docker image job)이 그 run에서 `success`로 실행됐다
+```
+
+pull request run, 다른 branch·event, fork, 실패/취소 run, force_all·`diff_base`가 있는 maintenance run, API를 읽을 수 없는 경우는 근거가 아니다. 근거 run이 아직 진행 중이면 최대 8분 기다린 뒤 결과에 따라 재사용하거나 전부 실행한다.
+
+| run | 재사용하면 건너뛰는 것 |
+| --- | --- |
+| dev → default branch PR | Security, language/migration CI, Docker image build·scan (`Verify`만 돈다) |
+| default branch push | Security, language/migration CI. Docker image job은 이 run의 sealed bundle이 production promotion handoff가 되므로 그대로 실행한다 |
+| 그 밖의 모든 run | 없음 |
+
+CI-only OCI artifact(`artifacts:`) job은 재사용하지 않는다. `reuse_verified: false` input으로 끌 수 있다.
+
+**caller 요구사항:** API로 run 기록을 읽으려면 caller의 `ci.yml`이 `permissions`에 `actions: read`를 추가해야 한다(`contents: read`와 함께). 없으면 API가 거부되어 재사용 없이 전부 실행한다(로그에 이유가 남는다). `project-ci.yml`은 workflow 전체 `permissions`를 선언하지 않는다. Contract job만 caller의 token 권한을 그대로 쓰고 나머지 job은 `contents: read`로 고정한다.
+
+한계: 재사용 여부는 job 이름 단위로 확인한다. 같은 language group 안에서 근거 run과 이번 run이 서로 다른 component를 검사했는지는 구분하지 않는다. Production deploy가 쓰는 image는 여전히 default branch push run이 빌드·scan한 bundle이다(`project deploy`는 그 run의 `Docker <service>` job을 요구한다). dev에서 빌드한 image를 production revision으로 승격하려면 gharp(trusted deployer) 쪽 변경이 필요하다.
 
 Public/fork/untrusted pull request는 self-hosted runner에서 checkout/build하지 않는다. Canonical CI의 최초 contract job이 caller repository ownership을 확인한 뒤에만 trusted source code를 실행한다.
 
@@ -457,6 +484,7 @@ on:
 
 permissions:
   contents: read
+  actions: read   # verified-tree reuse가 dev push run 기록을 읽는다. 없으면 재사용 없이 전부 실행한다.
 
 jobs:
   ci:
