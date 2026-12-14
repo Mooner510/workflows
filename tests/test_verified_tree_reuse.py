@@ -451,13 +451,14 @@ class ExecutionModeTest(unittest.TestCase):
             self.assertEqual(values["image_required"], "true")
             self.assertEqual(values["promotion_required"], "true")
 
-    def test_push_reuse_skips_checks_but_keeps_the_promotion_images(self):
+    def test_push_reuse_skips_checks_but_keeps_the_affected_promotion_images(self):
         values = self.mode("push", "checks")
         self.assertEqual(values["security_required"], "false")
         self.assertEqual(values["ci_required"], "false")
         self.assertEqual(values["image_required"], "true")
         self.assertEqual(values["promotion_required"], "true")
-        self.assertEqual(json.loads(values["image_services"]), ["api", "web"])
+        # AFFECTED_SERVICES is api only. web stays on its previous promotion.
+        self.assertEqual(json.loads(values["image_services"]), ["api"])
 
     def test_pull_request_reuse_skips_checks_and_images(self):
         values = self.mode("pull_request", "all", ref="1/merge", base_ref="master")

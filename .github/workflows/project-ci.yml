@@ -146,10 +146,13 @@ jobs:
             fi
           fi
 
+          # Publish only the services this diff affects. A default-branch push used to
+          # rebuild every service so the new revision had a sealed bundle for each
+          # one. Unchanged services kept the previous revision anyway, and each extra
+          # Docker job still took one of the four runner slots, so the jobs that
+          # actually changed waited behind builds with nothing new to compile.
+          # force_all and an unreadable contract still mark every service affected.
           image_services="$AFFECTED_SERVICES"
-          if [[ "$EVENT_NAME" == "push" && "$environment" == "prod" ]]; then
-            image_services="$(jq -c '[.[].name]' <<<"$SERVICES_JSON")"
-          fi
 
           image_required=false
           if [[ -n "$environment" && "$(jq 'length' <<<"$image_services")" -gt 0 ]]; then
@@ -176,8 +179,9 @@ jobs:
 
           # A trusted dev push run already verified this exact tree (ci/reuse). Security and language CI
           # have nothing new to check. The pull request into the default branch (scope "all") also reuses
-          # the Docker image build/scan; a push to the default branch still builds its images because the
-          # promotion handoff needs this run's own sealed bundles. CI-only OCI artifacts always run.
+          # the Docker image build/scan. A push to the default branch still builds the affected services,
+          # because the promotion handoff needs this run's own sealed bundles for those services.
+          # CI-only OCI artifacts always run.
           case "$REUSE_SCOPE" in
             checks)
               security_required=false
@@ -254,6 +258,8 @@ jobs:
           postgres-required: ${{ fromJSON(needs.contract.outputs.ci_groups)[matrix.target].postgres_required }}
           go-private-patterns: ${{ needs.contract.outputs.go_private_patterns }}
           private-repo-token: ${{ secrets.CI_PRIVATE_REPO_TOKEN }}
+          image-services: ${{ needs.contract.outputs.image_required == 'true' && needs.contract.outputs.image_services || '[]' }}
+          services: ${{ needs.contract.outputs.services }}
 
   images:
     name: Docker ${{ matrix.service }}

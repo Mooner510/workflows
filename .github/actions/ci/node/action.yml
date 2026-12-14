@@ -19,6 +19,14 @@ inputs:
     description: Run lint/typecheck/test/build after toolchain and dependency preparation.
     required: false
     default: 'true'
+  image-services:
+    description: JSON array of service names whose images this run actually builds. Empty when no image job runs.
+    required: false
+    default: '[]'
+  services:
+    description: JSON array of normalized services (name and path). Used to see which component directory an image compiles.
+    required: false
+    default: '[]'
 
 runs:
   using: composite
@@ -120,11 +128,20 @@ runs:
         CI: 'true'
         COMPONENTS_JSON: ${{ inputs.components }}
         PACKAGE_MANAGER: ${{ inputs.package-manager }}
+        IMAGE_SERVICES: ${{ inputs.image-services }}
+        SERVICES_JSON: ${{ inputs.services }}
       run: |
         set -euo pipefail
 
         workspace="$(realpath "$GITHUB_WORKSPACE")"
         components="$(jq -c '.' <<<"$COMPONENTS_JSON")"
+        # A service image whose path is this component runs the package build (pnpm build and
+        # the same) inside Docker. Doing it again here only lengthens the language job, which
+        # is usually the long pole. Lint, type check and test still run. An explicit ci_scripts
+        # list is left alone, and a run that builds no image still runs build.
+        built_paths="$(jq -c --argjson images "${IMAGE_SERVICES:-[]}" \
+          '[.[] | select(.name as $name | $images | index($name) != null) | .path]' \
+          <<<"${SERVICES_JSON:-[]}")"
         declare -A checked=()
 
         has_script() {
@@ -191,7 +208,11 @@ runs:
             run_script "$component" test
           fi
           if has_script "$component" build; then
-            run_script "$component" build
+            if jq -e --arg path "$path" 'index($path) != null' <<<"$built_paths" >/dev/null; then
+              echo "==> Skip build for $name: this run's image for $path compiles the package."
+            else
+              run_script "$component" build
+            fi
           fi
 
           checked[$component]=1

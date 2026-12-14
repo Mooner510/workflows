@@ -735,6 +735,21 @@ exec python3 -c 'import json, sys; sys.exit(0 if sys.argv[1] in json.load(open("
 FAKE_PNPM = """#!/bin/bash
 echo "$*" >>"$NODE_CALLS"
 """
+FAKE_REALPATH = """#!/bin/bash
+# macOS realpath has no GNU -e. Require the path to exist when -e is passed, then resolve it.
+require=false
+target=""
+for arg in "$@"; do
+  case "$arg" in
+    -e|-e*) require=true ;;
+    *) target="$arg" ;;
+  esac
+done
+if [[ "$require" == true && ! -e "$target" ]]; then
+  exit 1
+fi
+python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$target"
+"""
 
 
 class NodeScriptsTest(unittest.TestCase):
@@ -744,17 +759,21 @@ class NodeScriptsTest(unittest.TestCase):
         workspace.write("web/package.json", json.dumps({"scripts": scripts}))
         bin_dir = workspace.root / "bin"
         bin_dir.mkdir()
-        for tool, body in [("node", FAKE_NODE), ("pnpm", FAKE_PNPM)]:
+        for tool, body in [("node", FAKE_NODE), ("pnpm", FAKE_PNPM), ("realpath", FAKE_REALPATH)]:
             (bin_dir / tool).write_text(body, encoding="utf-8")
             (bin_dir / tool).chmod(0o755)
         calls = workspace.root / "calls"
         calls.write_text("", encoding="utf-8")
+        image_services = extra.pop("IMAGE_SERVICES", "[]")
+        services_json = extra.pop("SERVICES_JSON", "[]")
         component = {"name": "web", "type": "node", "path": "web", "package_manager": "pnpm", **extra}
         result, _ = workspace.run(
             run_block("ci/node", "Run common Node checks"),
             {
                 "COMPONENTS_JSON": json.dumps([component]),
                 "PACKAGE_MANAGER": "pnpm",
+                "IMAGE_SERVICES": image_services,
+                "SERVICES_JSON": services_json,
                 "NODE_CALLS": str(calls),
                 "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
             },
@@ -765,6 +784,34 @@ class NodeScriptsTest(unittest.TestCase):
         result, calls = self.run_component()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(calls, ["run lint", "run typecheck", "run test", "run build"])
+
+    def test_build_is_skipped_when_this_run_compiles_the_same_directory(self):
+        result, calls = self.run_component(
+            deploy_services=["web"],
+            IMAGE_SERVICES='["web"]',
+            SERVICES_JSON='[{"name":"web","path":"web"}]',
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(calls, ["run lint", "run typecheck", "run test"])
+        self.assertIn("Skip build for web", result.stdout)
+
+    def test_build_still_runs_when_the_image_is_a_different_directory(self):
+        result, calls = self.run_component(
+            deploy_services=["api"],
+            IMAGE_SERVICES='["api"]',
+            SERVICES_JSON='[{"name":"api","path":"services/api"}]',
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(calls, ["run lint", "run typecheck", "run test", "run build"])
+
+    def test_explicit_ci_scripts_still_build_when_an_image_covers_the_directory(self):
+        result, calls = self.run_component(
+            ci_scripts=["build"],
+            IMAGE_SERVICES='["web"]',
+            SERVICES_JSON='[{"name":"web","path":"web"}]',
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(calls, ["run build"])
 
     def test_ci_scripts_replace_default_checks(self):
         result, calls = self.run_component(ci_scripts=["typecheck"])
