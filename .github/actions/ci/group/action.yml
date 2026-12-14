@@ -30,6 +30,14 @@ inputs:
   private-repo-token:
     required: false
     default: ''
+  image-services:
+    description: JSON array of service names whose images this run builds. Empty when it builds none.
+    required: false
+    default: '[]'
+  services:
+    description: JSON array of normalized services, so Node CI can see which directory an image compiles.
+    required: false
+    default: '[]'
 
 runs:
   using: composite
@@ -209,6 +217,8 @@ runs:
         version: ${{ inputs.version }}
         package-manager: ${{ inputs.package-manager }}
         private_repo_token: ${{ inputs.private-repo-token }}
+        image-services: ${{ inputs.image-services }}
+        services: ${{ inputs.services }}
 
     - name: Java/Kotlin CI
       if: inputs.type == 'java-kotlin'

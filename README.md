@@ -131,7 +131,7 @@ Gradle `java-kotlin` component가 watch하는 Gradle version catalog(`*.versions
 
 `java-kotlin` component는 다른 언어처럼 Java version, build tool, profile이 같으면 CI job 하나(`Java <version> (<profile>)`, profile이 없으면 build tool 이름)로 묶인다. 영향받은 component만 그 job에 들어간다. job 준비, JDK/SDK 준비, Gradle cache 준비는 한 번만 하고, component는 선언 순서대로 각자 일회용 Gradle JVM(`--no-daemon`)에서 검사한다. daemon 하나를 여러 Android 빌드가 같이 쓰면 Metaspace가 부족해지기 때문이다. 앞 component가 실패해도 나머지를 끝까지 검사한 뒤 실패한 component를 모아 실패로 끝난다. 묶는 기준은 CI(language check)뿐이며 Docker image·OCI artifact job은 지금처럼 service·artifact마다 따로 돈다.
 
-`node` component의 `ci_scripts`는 기본 검사(lint, type check, test, build)를 대신해 실행할 package script 목록이다(최대 8개, 중복 불가). 나열한 순서대로 실행하고, package.json에 없는 script가 있으면 실패한다. 생략하면 기본 검사를 그대로 한다.
+`node` component의 `ci_scripts`는 기본 검사(lint, type check, test, build)를 대신해 실행할 package script 목록이다(최대 8개, 중복 불가). 나열한 순서대로 실행하고, package.json에 없는 script가 있으면 실패한다. 생략하면 기본 검사를 그대로 한다. 다만 이번 run이 그 component와 같은 경로의 service image를 만들면 기본 `build`는 건너뛴다. 이미지 빌드가 그 패키지를 컴파일하고, lint·type check·test는 그대로다. `ci_scripts`에 `build`를 적으면 그때도 실행한다.
 
 `python` component는 component path에 `pyproject.toml`과 `uv.lock`이 반드시 있어야 한다. `python_version`은 exact `x.y.z`만 허용하며 생략하면 workflows 전체 기본값 CPython `3.14.8`을 사용한다(Go처럼 전체가 하나의 기본 버전을 쓴다). Python component는 `postgres_test`를 지원하지 않으며 migration engine은 `goose`만 허용한다.
 
@@ -279,7 +279,7 @@ Load .github/stacks.yml
 | `.github/actions/**` (consumer local action) | 모든 component, service, artifact |
 | `.github/stacks.yml` | 바뀐 component/service/artifact entry만. 최상위 key 변경·판독 불가면 전부 |
 
-default branch push는 이 규칙과 별개로 모든 service image를 빌드한다(아래 production promotion 참고).
+default branch push도 같은 영향 범위를 따른다. 바뀐 service만 image를 만들고, 안 바뀐 service는 이전 revision의 promotion을 유지한다. `force_all`이거나 contract를 판독할 수 없으면 전부 빌드한다.
 
 Security:
 
@@ -365,7 +365,7 @@ pull request run, 다른 branch·event, fork, 실패/취소 run, force_all·`dif
 | run | 재사용하면 건너뛰는 것 |
 | --- | --- |
 | dev → default branch PR | Security, language/migration CI, Docker image build·scan (`Verify`만 돈다) |
-| default branch push | Security, language/migration CI. Docker image job은 이 run의 sealed bundle이 production promotion handoff가 되므로 그대로 실행한다 |
+| default branch push | Security, language/migration CI. 바뀐 service의 Docker image job은 이 run의 sealed bundle이 production promotion handoff가 되므로 그대로 실행한다 |
 | 그 밖의 모든 run | 없음 |
 
 CI-only OCI artifact(`artifacts:`) job은 재사용하지 않는다. `reuse_verified: false` input으로 끌 수 있다.
@@ -378,7 +378,7 @@ Public/fork/untrusted pull request는 self-hosted runner에서 checkout/build하
 
 ## Production promotion and local operator
 
-Default-branch push가 canonical CI를 통과하면 모든 deployable service의 environment-independent OCI artifact를 publish한다.
+Default-branch push가 canonical CI를 통과하면 이번 diff에 걸린 service의 environment-independent OCI artifact를 publish한다. 안 바뀐 service는 이전 revision 그대로 남는다.
 
 ```text
 default branch push
