@@ -41,6 +41,23 @@ runs:
         GRADLE
             started=$SECONDS
 
+            # Flyway can populate the writable Gradle home before this step. Preserve
+            # those entries and only link cache entries that are still missing.
+            link_missing='
+              dest="$1"
+              shift
+              missing=()
+              for source; do
+                target="$dest/${source##*/}"
+                if [[ ! -e "$target" && ! -L "$target" ]]; then
+                  missing+=("$source")
+                fi
+              done
+              if (( ${#missing[@]} )); then
+                ln -s -t "$dest" -- "${missing[@]}"
+              fi
+            '
+
             # link_entries SRC DEST MODE: link SRC's child directories into DEST (MODE=all also
             # links regular files); lock and properties files are always copied. Hidden entries
             # are copied too: fine-grained caches (<version>/transforms) keep per-entry lock files
@@ -53,11 +70,11 @@ runs:
               mkdir -p "$dest"
               if [[ "$mode" == all ]]; then
                 find "$src" -mindepth 1 -maxdepth 1 ! -name '.*' \( -xtype d -o \( ! -name '*.lock' ! -name '*.lck' ! -name '*.properties' \) \) \
-                  -exec ln -s -t "$dest" -- {} +
+                  -exec bash -c "$link_missing" bash "$dest" {} +
                 find "$src" -mindepth 1 -maxdepth 1 ! -name '*.lck' \( -name '.*' -o \( ! -xtype d \( -name '*.lock' -o -name '*.properties' \) \) \) \
                   -exec cp -a -t "$dest" -- {} +
               else
-                find "$src" -mindepth 1 -maxdepth 1 ! -name '.*' -xtype d -exec ln -s -t "$dest" -- {} +
+                find "$src" -mindepth 1 -maxdepth 1 ! -name '.*' -xtype d -exec bash -c "$link_missing" bash "$dest" {} +
                 find "$src" -mindepth 1 -maxdepth 1 ! -name '*.lck' \( -name '.*' -o ! -xtype d \) -exec cp -a -t "$dest" -- {} +
               fi
             }
