@@ -52,6 +52,7 @@ jobs:
       image_environment: ${{ steps.mode.outputs.environment }}
       image_required: ${{ steps.mode.outputs.image_required }}
       promotion_required: ${{ steps.mode.outputs.promotion_required }}
+      retain_required: ${{ steps.mode.outputs.retain_required }}
       artifact_names: ${{ steps.mode.outputs.artifact_names }}
       artifact_required: ${{ steps.mode.outputs.artifact_required }}
       ci_required: ${{ steps.mode.outputs.ci_required }}
@@ -174,6 +175,13 @@ jobs:
             artifact_required=true
           fi
 
+          # Retention follows the push itself, not promotion_required: a push that changes only an
+          # artifact has no service image to promote, and its bundle would otherwise be discarded.
+          retain_required=false
+          if [[ "$EVENT_NAME" == "push" && "$artifact_required" == "true" ]]; then
+            retain_required=true
+          fi
+
           if [[ "$CI_TARGETS" == "[]" ]]; then ci_required=false; else ci_required=true; fi
           if [[ "$HAS_CHANGES" == "true" ]]; then security_required=true; else security_required=false; fi
 
@@ -200,6 +208,7 @@ jobs:
             echo "image_required=$image_required"
             echo "image_services=$image_services"
             echo "promotion_required=$promotion_required"
+            echo "retain_required=$retain_required"
             echo "artifact_names=$artifact_names"
             echo "artifact_required=$artifact_required"
             echo "ci_required=$ci_required"
@@ -319,7 +328,7 @@ jobs:
     needs: contract
     if: needs.contract.outputs.artifact_required == 'true'
     # On a promotable push, gharp seals the bundle and retains it for host installation after verifying the run.
-    runs-on: [self-hosted, linux, "gharp-artifact-${{ github.run_id }}-${{ github.run_attempt }}", "${{ needs.contract.outputs.promotion_required == 'true' && format('gharp-retain-{0}', matrix.artifact) || format('gharp-scratch-{0}', matrix.artifact) }}"]
+    runs-on: [self-hosted, linux, "gharp-artifact-${{ github.run_id }}-${{ github.run_attempt }}", "${{ needs.contract.outputs.retain_required == 'true' && format('gharp-retain-{0}', matrix.artifact) || format('gharp-scratch-{0}', matrix.artifact) }}"]
     permissions:
       contents: read
     timeout-minutes: 45
