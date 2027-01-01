@@ -418,7 +418,7 @@ class ExecutionModeTest(unittest.TestCase):
 
     SERVICES = json.dumps([{"name": "api"}, {"name": "web"}])
 
-    def mode(self, event, reuse_scope, ref="master", base_ref=""):
+    def mode(self, event, reuse_scope, ref="master", base_ref="", **overrides):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "output"
             output.write_text("", encoding="utf-8")
@@ -436,6 +436,7 @@ class ExecutionModeTest(unittest.TestCase):
                 "CI_TARGETS": '["python-3.14.8"]',
                 "HAS_CHANGES": "true",
                 "REUSE_SCOPE": reuse_scope,
+                **overrides,
             }
             script = workflow_step_script("project-ci.yml", "Resolve branch execution mode")
             result = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
@@ -466,6 +467,36 @@ class ExecutionModeTest(unittest.TestCase):
         self.assertEqual(values["ci_required"], "false")
         self.assertEqual(values["image_required"], "false")
         self.assertEqual(values["promotion_required"], "false")
+
+    ARTIFACT = {"ARTIFACTS_JSON": '[{"name":"runner"}]', "AFFECTED_ARTIFACTS": '["runner"]'}
+
+    def test_a_push_that_changes_only_an_artifact_retains_it(self):
+        for ref in ("master", "dev"):
+            values = self.mode("push", "none", ref=ref, AFFECTED_SERVICES="[]", **self.ARTIFACT)
+            self.assertEqual(values["promotion_required"], "false")
+            self.assertEqual(values["artifact_required"], "true")
+            self.assertEqual(values["retain_required"], "true")
+
+    def test_a_push_with_services_retains_its_artifacts(self):
+        for scope in ("none", "checks"):
+            self.assertEqual(self.mode("push", scope, **self.ARTIFACT)["retain_required"], "true")
+
+    def test_other_runs_never_retain_artifacts(self):
+        pull_request = self.mode("pull_request", "none", ref="1/merge", base_ref="master", **self.ARTIFACT)
+        self.assertEqual(pull_request["artifact_required"], "true")
+        for values in (
+            pull_request,
+            self.mode("workflow_dispatch", "none", **self.ARTIFACT),
+            self.mode("push", "none", ref="feature", **self.ARTIFACT),
+            self.mode("push", "none"),
+        ):
+            self.assertEqual(values["retain_required"], "false")
+
+    def test_the_artifact_runner_label_follows_retention(self):
+        workflow = (WORKFLOWS / "project-ci.yml").read_text(encoding="utf-8")
+        line = next(line for line in workflow.splitlines() if "gharp-retain-{0}" in line)
+        self.assertIn("needs.contract.outputs.retain_required == 'true' && format('gharp-retain-{0}'", line)
+        self.assertIn("|| format('gharp-scratch-{0}'", line)
 
     def test_reuse_never_touches_ci_only_artifacts(self):
         script = workflow_step_script("project-ci.yml", "Resolve branch execution mode")
